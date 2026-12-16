@@ -1,0 +1,132 @@
+name: Windows Git Bash release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable version such as 0.178.0 (empty selects latest)'
+        required: false
+        type: string
+  schedule:
+    - cron: '27 21 * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    if: github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - name: Resolve a stable upstream release
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          endpoint=latest
+          if [[ -n "$REQUESTED" ]]; then
+            [[ "$REQUESTED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            endpoint="tags/rust-v$REQUESTED"
+          fi
+          tag=$(gh api "repos/openai/codex/releases/$endpoint" --jq 'select(.draft==false and .prerelease==false) | .tag_name')
+          [[ "$tag" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#rust-v}
+          [[ -z "$REQUESTED" || "$REQUESTED" == "$version" ]]
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "v$version" <<< "$existing"; then
+            echo "Already released v$version"
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          commit=$(gh api "repos/openai/codex/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          printf 'version=%s\ncommit=%s\nbuild=true\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+          echo "$tag at $commit"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      UPSTREAM: ${{ needs.resolve.outputs.commit }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Fetch and patch the resolved commit
+        run: |
+          set -euo pipefail
+          git config --global core.longpaths true
+          git -c core.autocrlf=false clone --depth 1 --branch "rust-v$VERSION" https://github.com/openai/codex.git upstream
+          [[ "$(git -C upstream rev-parse HEAD)" == "$UPSTREAM" ]]
+          python patch.py upstream
+          git -C upstream diff --check
+          [[ "$(git -C upstream diff --name-only)" == codex-rs/shell-command/src/shell_detect.rs ]]
+          git -C upstream diff
+      - name: Compile the x64 CLI with the upstream Rust toolchain
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          toolchain=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])' | tr -d '\r')
+          [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustc "+$toolchain" -vV | grep -F 'host: x86_64-pc-windows-msvc'
+          python ../../lock.py "$VERSION" "$toolchain"
+          cargo "+$toolchain" build --locked --release -p codex-cli --bin codex
+      - name: Verify version and execute Git Bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp upstream/codex-rs/target/release/codex.exe upstream/LICENSE upstream/NOTICE dist/
+          python verify.py dist/codex.exe "$VERSION"
+          cd dist
+          printf 'upstream=%s\nworkflow=%s\nversion=%s\n' "$UPSTREAM" "$GITHUB_SHA" "$VERSION" > build.txt
+          sha256sum codex.exe LICENSE NOTICE build.txt > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-binary
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-binary
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          UPSTREAM: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          sha256sum codex.exe LICENSE NOTICE build.txt | diff - SHA256SUMS
+          gh release create "v$VERSION" codex.exe LICENSE NOTICE build.txt SHA256SUMS \
+            --target "$GITHUB_SHA" --title "Codex $VERSION for Windows x64 with Git Bash" \
+            --notes "Unofficial build of https://github.com/openai/codex/commit/$UPSTREAM. This build prefers Git for Windows as the default CLI shell. See build.txt and SHA256SUMS."
