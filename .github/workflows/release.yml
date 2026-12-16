@@ -81,7 +81,7 @@ jobs:
           git -C upstream diff --check
           [[ "$(git -C upstream diff --name-only)" == codex-rs/shell-command/src/shell_detect.rs ]]
           git -C upstream diff
-      - name: Compile the x64 CLI with the upstream Rust toolchain
+      - name: Install the pinned Rust toolchain
         working-directory: upstream/codex-rs
         run: |
           set -euo pipefail
@@ -89,8 +89,33 @@ jobs:
           [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           rustup toolchain install "$toolchain" --profile minimal --no-self-update
           rustc "+$toolchain" -vV | grep -F 'host: x86_64-pc-windows-msvc'
-          python ../../lock.py "$VERSION" "$toolchain"
-          cargo "+$toolchain" build --locked --release -p codex-cli --bin codex
+          echo "TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: Restore public crate downloads
+        id: crates
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cargo/registry/cache/index.crates.io-*/*.crate
+          key: public-crates-win64-v1
+      - name: Resolve dependencies and verify third-party locks
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          python ../../lock.py "$VERSION" "$TOOLCHAIN"
+          cache_size=$(du -sk ~/.cargo/registry/cache | cut -f1)
+          if (( cache_size <= 524288 )); then
+            echo 'SAVE_CRATES=true' >> "$GITHUB_ENV"
+          fi
+      - name: Save public crate downloads (one key, at most 512 MiB)
+        if: steps.crates.outputs.cache-hit != 'true' && env.SAVE_CRATES == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cargo/registry/cache/index.crates.io-*/*.crate
+          key: public-crates-win64-v1
+      - name: Compile the Windows x64 CLI
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          cargo "+$TOOLCHAIN" build --locked --release -p codex-cli --bin codex
       - name: Verify version and execute Git Bash
         timeout-minutes: 3
         run: |
@@ -100,7 +125,7 @@ jobs:
           python verify.py dist/codex.exe "$VERSION"
           cd dist
           printf 'upstream=%s\nworkflow=%s\nversion=%s\n' "$UPSTREAM" "$GITHUB_SHA" "$VERSION" > build.txt
-          sha256sum codex.exe LICENSE NOTICE build.txt > SHA256SUMS
+          sha256sum --binary codex.exe LICENSE NOTICE build.txt > SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-binary
@@ -126,7 +151,7 @@ jobs:
           UPSTREAM: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          sha256sum codex.exe LICENSE NOTICE build.txt | diff - SHA256SUMS
+          sha256sum --binary codex.exe LICENSE NOTICE build.txt | diff - SHA256SUMS
           gh release create "v$VERSION" codex.exe LICENSE NOTICE build.txt SHA256SUMS \
             --target "$GITHUB_SHA" --title "Codex $VERSION for Windows x64 with Git Bash" \
             --notes "Unofficial build of https://github.com/openai/codex/commit/$UPSTREAM. This build prefers Git for Windows as the default CLI shell. See build.txt and SHA256SUMS."
